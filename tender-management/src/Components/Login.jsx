@@ -7,6 +7,8 @@ import '../CSS/Login.css';
 import { toast } from 'react-toastify';
 import { useNavigate } from 'react-router-dom';
 
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080/tactive';
+
 function Login() {
   const [loading, setLoading] = useState(false);
   const [username, setUsername] = useState('');
@@ -43,7 +45,7 @@ function Login() {
     setLoading(true);
     e.preventDefault();
     try {
-      const response = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/login`, {
+      const response = await axios.post(`${API_BASE_URL}/login`, {
         username,
         password,
       });
@@ -53,7 +55,28 @@ function Login() {
         setTimeout(() => navigate('/dashboard'), 1000);
       }
     } catch (error) {
-      toast.error('Invalid Credentials!', { duration: 3000 });
+      const status = error?.response?.status;
+      const data   = error?.response?.data;
+
+      if (status === 429) {
+        // Account locked — show remaining minutes from backend
+        const mins = data?.remainingMinutes;
+        const lockMsg = mins
+          ? `Your account is locked. Please try again after ${mins} minute(s).`
+          : 'Your account is locked. Please try again later.';
+        toast.error(lockMsg, { autoClose: 6000 });
+      } else if (status === 401) {
+        // Wrong credentials — show remaining attempts if available
+        const remaining = data?.remainingAttempts;
+        // const credMsg = remaining !== undefined && remaining !== null
+        //   ? `Invalid credentials. ${remaining} attempt(s) remaining before lockout.`
+        //   : 'Invalid username or password.';
+          const credMsg = remaining !== undefined && remaining !== null
+          ? "Invalid credentials." : "Invalid username or password";
+        toast.error(credMsg, { autoClose: 4000 });
+      } else {
+        toast.error('Login failed. Please try again.', { autoClose: 3000 });
+      }
       console.error(error);
     } finally {
       setLoading(false);
@@ -68,7 +91,7 @@ function Login() {
     setLoading(true);
     try {
       const response = await axios.post(
-        `${import.meta.env.VITE_API_BASE_URL}/forgot-password`,
+        `${API_BASE_URL}/forgot-password`,
         null,
         { params: { username: forgotUsername } }
       );
@@ -114,7 +137,7 @@ function Login() {
     }
     setLoading(true);
     try {
-      const response = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/verify-reset-otp`, {
+      const response = await axios.post(`${API_BASE_URL}/verify-reset-otp`, {
         username: forgotUsername,
         otp: otpValue,
         resetToken: resetToken,
@@ -137,7 +160,7 @@ function Login() {
     }
     setLoading(true);
     try {
-      await axios.post(`${import.meta.env.VITE_API_BASE_URL}/reset-password`, {
+      await axios.post(`${API_BASE_URL}/reset-password`, {
         username: forgotUsername,
         newPassword,
         resetAuthToken,
