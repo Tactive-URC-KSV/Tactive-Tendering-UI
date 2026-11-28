@@ -97,6 +97,7 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
       { fields: 'division', mappingFields: [], importance: 'Optional', label: 'Division' },
       { fields: 'rateOnly', mappingFields: [], importance: 'Optional', label: 'Rate Only' },
       { fields: 'provisionalSum', mappingFields: [], importance: 'Optional', label: 'Provisional Sum' },
+      { fields: 'amount', mappingFields: [], importance: 'Optional', label: 'Amount' },
       { fields: 'notQuotedBoq', mappingFields: [], importance: 'Optional', label: 'Not Quoted BOQ' },
       { fields: 'pageNo', mappingFields: [], importance: 'Optional', label: 'Page No' },
    ]);
@@ -467,12 +468,29 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                }
             }
          );
-         const merged = response.data.map(item => ({
-            ...item,
-            level: levelMap[item.sno] ?? item.level,
-            lastLevel: isLastLevelRow(item),
-            parentSno: parentMap[item.sno] ?? item.parentSno,
-         }));
+         const isLsCode = (uomVal) => {
+            const normalized = (uomVal || '').toString().trim().toUpperCase();
+            return normalized === 'LS' || normalized === 'LUMPSUM' || normalized === 'LUMP SUM';
+         };
+         const merged = response.data.map(item => {
+            const isLeaf = isLastLevelRow(item);
+            const isRateOnly = Boolean(item.rateOnly);
+            const autoQtyOne = isLeaf && (isRateOnly || isLsCode(item.uom));
+            const effectiveQty = autoQtyOne ? 1 : item.quantity;
+            const normalizedItem = {
+               ...item,
+               rateOnly: item.rateOnly ?? (isLeaf ? false : null),
+               provisionalSum: item.provisionalSum ?? (isLeaf ? false : null),
+               notQuotedBoq: item.notQuotedBoq ?? (isLeaf ? false : null),
+               quantity: effectiveQty,
+            };
+            return {
+               ...normalizedItem,
+               level: levelMap[item.sno] ?? item.level,
+               lastLevel: isLastLevelRow(normalizedItem),
+               parentSno: parentMap[item.sno] ?? item.parentSno,
+            };
+         });
          setExcelData(merged);
 
          // Auto-expand Level 1 items
@@ -625,38 +643,170 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
       const isParentRow = (item) => parentSnos.has(item.sno);
       const isLeafRow   = (item) => !parentSnos.has(item.sno);
 
-      // Validation: Parent BOQ rows must NOT have UOM or Quantity
-      const parentRowsWithUomOrQty = excelData.filter(item => {
+      // Validation: Child BOQ level must be exactly Parent Level + 1 (not <= parent level and not skipping levels)
+      const snoToItem = new Map(excelData.map(item => [item.sno, item]));
+      const invalidLevelChildren = [];
+      for (let i = 0; i < excelData.length; i++) {
+         const item = excelData[i];
+         const childLevel = getEffectiveLevel(item);
+         const pSno = parentMap[item.sno] ?? item.parentSno;
+         if (pSno && pSno > 0 && snoToItem.has(pSno)) {
+            const parentLevel = getEffectiveLevel(snoToItem.get(pSno));
+            if (childLevel !== parentLevel + 1) {
+               invalidLevelChildren.push(item);
+               continue;
+            }
+         }
+         if (i > 0) {
+            const prevLevel = getEffectiveLevel(excelData[i - 1]);
+            if (childLevel > prevLevel + 1) {
+               invalidLevelChildren.push(item);
+            }
+         }
+      }
+      if (invalidLevelChildren.length > 0) {
+         const names = invalidLevelChildren.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         toast.error(`Child BOQ level should be next level to parent (not less than, equal to, or skipping levels): ${names}`);
+         return;
+      }
+
+      // Validation: Parent BOQ rows must NOT have UOM, Quantity, or Amount
+      const parentRowsWithUom = excelData.filter(item => {
          if (!isParentRow(item)) return false;
-         const hasUom = item.uom && item.uom.toString().trim() !== '';
-         const hasQty = item.quantity !== null && item.quantity !== undefined &&
-                        item.quantity.toString().trim() !== '' && Number(item.quantity) !== 0;
-         return hasUom || hasQty;
+         return item.uom && item.uom.toString().trim() !== '';
       });
-      if (parentRowsWithUomOrQty.length > 0) {
-         const names = parentRowsWithUomOrQty.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
-         toast.error(`Parent BOQ items should not have UOM or Quantity: ${names}`);
+      if (parentRowsWithUom.length > 0) {
+         const names = parentRowsWithUom.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         toast.error(`Parent BOQ items should not have UOM: ${names}`);
+         return;
+      }
+
+      const parentRowsWithQty = excelData.filter(item => {
+         if (!isParentRow(item)) return false;
+         return item.quantity !== null && item.quantity !== undefined &&
+                item.quantity.toString().trim() !== '' && Number(item.quantity) !== 0;
+      });
+      if (parentRowsWithQty.length > 0) {
+         const names = parentRowsWithQty.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         toast.error(`BOQ Qty Should Be Equal To 0 or Empty: ${names}`);
+         return;
+      }
+
+      const parentRowsWithAmount = excelData.filter(item => {
+         if (!isParentRow(item)) return false;
+         return item.amount !== null && item.amount !== undefined &&
+                item.amount.toString().trim() !== '' && Number(item.amount) !== 0;
+      });
+      if (parentRowsWithAmount.length > 0) {
+         const names = parentRowsWithAmount.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         toast.error(`BOQ Amount Should Be Equal To 0 or Empty: ${names}`);
+         return;
+      }
+
+      const isLsUom = (item) => {
+         const rawUom = (item.uom || '').toString().trim();
+         if (!rawUom) return false;
+         const upper = rawUom.toUpperCase();
+         if (upper === 'LS' || upper === 'LUMPSUM' || upper === 'LUMP SUM') return true;
+         const sanitized = normalizeUomMappingKey(rawUom);
+         const mappedCode = uomModal.mapping?.[rawUom] ||
+            savedUomMappings.find(m => normalizeUomMappingKey(m.clientUom || '') === sanitized)?.uomCode;
+         return mappedCode ? mappedCode.trim().toUpperCase() === 'LS' : false;
+      };
+
+      const isValidZeroOrOne = (rawVal) => {
+         if (rawVal === null || rawVal === undefined) return true;
+         const trimmed = rawVal.toString().trim();
+         if (trimmed === '' || trimmed === '-') return true;
+         return trimmed === '0' || trimmed === '1' || trimmed === '0.0' || trimmed === '1.0';
+      };
+
+      // Validation: Provisional Sum must be 0 or 1 (when provided)
+      const invalidProvisionalSum = excelData.filter(item => !isValidZeroOrOne(item.rawProvisionalSum));
+      if (invalidProvisionalSum.length > 0) {
+         const names = invalidProvisionalSum.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         toast.error(`Provisional Sum Should be 0 or 1: ${names}`);
+         return;
+      }
+
+      // Validation: Not Quoted must be 0 or 1 (when provided)
+      const invalidNotQuoted = excelData.filter(item => !isValidZeroOrOne(item.rawNotQuotedBoq));
+      if (invalidNotQuoted.length > 0) {
+         const names = invalidNotQuoted.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         toast.error(`Not Quoted Should be 0 or 1: ${names}`);
+         return;
+      }
+
+      // Validation: Rate Only 'Yes' and UOM 'LS' Combination Not applicable
+      const rateOnlyWithLs = excelData.filter(item => item.rateOnly === true && isLsUom(item));
+      if (rateOnlyWithLs.length > 0) {
+         const names = rateOnlyWithLs.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         toast.error(`Rate Only 'Yes' and UOM 'LS' Combination Not applicable: ${names}`);
          return;
       }
 
       // Validation: Last-level (leaf) BOQ rows MUST have both UOM and Quantity (Excel only, not PDF)
       if (fileType !== 'pdf') {
-         const lastLevelMissingUomOrQty = excelData.filter(item => {
+         const lastLevelMissingUom = excelData.filter(item => {
             if (!isLeafRow(item)) return false;
             const hasUom = item.uom && item.uom.toString().trim() !== '';
-            const hasQty = item.quantity !== null && item.quantity !== undefined &&
-                           item.quantity.toString().trim() !== '' && Number(item.quantity) !== 0;
-            return !hasUom || !hasQty;
+            return !hasUom;
          });
-         if (lastLevelMissingUomOrQty.length > 0) {
-            const names = lastLevelMissingUomOrQty.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         if (lastLevelMissingUom.length > 0) {
+            const names = lastLevelMissingUom.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
             toast.error(`Last-level BOQ items must have both UOM and Quantity: ${names}`);
+            return;
+         }
+
+         // BOQ Qty validations for non-LS & non-RateOnly leaf rows
+         const zeroOrMissingQty = excelData.filter(item => {
+            if (!isLeafRow(item) || isLsUom(item) || item.rateOnly === true) return false;
+            const qtyMissing = item.quantity === null || item.quantity === undefined || item.quantity.toString().trim() === '';
+            return qtyMissing || Number(item.quantity) === 0;
+         });
+         if (zeroOrMissingQty.length > 0) {
+            const names = zeroOrMissingQty.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+            toast.error(`BOQ Qty Should Not Be Equal To 0: ${names}`);
+            return;
+         }
+
+         const nonPositiveQty = excelData.filter(item => {
+            if (!isLeafRow(item) || isLsUom(item) || item.rateOnly === true) return false;
+            const qty = Number(item.quantity);
+            return Number.isNaN(qty) || qty <= 0;
+         });
+         if (nonPositiveQty.length > 0) {
+            const names = nonPositiveQty.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+            toast.error(`BOQ Qty Should Be Greater Than 0: ${names}`);
             return;
          }
       }
 
+      // Validation: Non-zero BOQ Amount for Child BOQ other than Provisional Sum = 1
+      const invalidBoqAmount = excelData.filter(item => {
+         if (!isLeafRow(item) || item.provisionalSum === true) return false;
+         const amt = item.amount;
+         return amt !== null && amt !== undefined && amt !== '' && Number(amt) !== 0;
+      });
+      if (invalidBoqAmount.length > 0) {
+         const names = invalidBoqAmount.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         toast.error(`BOQ Amount Should Be Equal To 0 or Empty: ${names}`);
+         return;
+      }
+
+      const provSumNonLsRows = excelData.filter(item =>
+         item.provisionalSum === true && item.uom && item.uom.toString().trim() !== '' && !isLsUom(item)
+      );
+      if (provSumNonLsRows.length > 0) {
+         toast.info("For Provisional Sum items, UOM must be LS/Lumpsum — Master UOM is automatically converted to LS while Client UOM remains unchanged.");
+      }
+
       if (isExternalAccess && !uomMapResolved) {
-         const uniqueUoms = [...new Set(excelData.filter(row => row.uom && row.uom.trim() !== '').map(row => row.uom.trim()))];
+         const uniqueUoms = [...new Set(
+            excelData
+               .filter(row => row.uom && row.uom.trim() !== '' && row.provisionalSum !== true)
+               .map(row => row.uom.trim())
+         )];
          const unmatched = [];
          const savedUomKeys = new Set(savedUomMappings.map(mapping => normalizeUomMappingKey(mapping.clientUom || '')));
          uniqueUoms.forEach(uomStr => {
@@ -1056,26 +1206,28 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
             // Check if the row being set has UOM or Qty (is a last-level/leaf row)
             const currentSetRowIsLast = isLastLevelRow(excelData[itemIndex]);
 
-            let hasFoundLastLevel = false;
-            for (let i = itemIndex + 1; i < excelData.length; i++) {
-               const currentRow = excelData[i];
-               const currentSno = currentRow.sno;
-               const isLast = isLastLevelRow(currentRow);
+            // Only propagate to subsequent rows when editing a parent (non-last-level) row.
+            // Changing a last-level row (e.g. A.1.1 or A.1.2) should only update that row itself.
+            if (!currentSetRowIsLast) {
+               let hasFoundLastLevel = false;
+               for (let i = itemIndex + 1; i < excelData.length; i++) {
+                  const currentRow = excelData[i];
+                  const currentSno = currentRow.sno;
+                  const isLast = isLastLevelRow(currentRow);
 
-               if (hasFoundLastLevel && !isLast) {
-                  break;
-               }
+                  if (hasFoundLastLevel && !isLast) {
+                     break;
+                  }
 
-               // If current set row has UOM/Qty AND next row also has UOM/Qty → siblings → DON'T increment level
-               const isSibling = currentSetRowIsLast && isLast;
-               const assignedLevel = (autoIncreaseLevel && !isSibling) ? level + 1 : level;
-               const assignedParent = isSibling ? updatedParentMap[sno] : sno;
+                  const assignedLevel = autoIncreaseLevel ? level + 1 : level;
+                  const assignedParent = autoIncreaseLevel ? sno : updatedParentMap[sno];
 
-               updatedLevelMap[currentSno] = assignedLevel;
-               updatedParentMap[currentSno] = assignedParent;
+                  updatedLevelMap[currentSno] = assignedLevel;
+                  updatedParentMap[currentSno] = assignedParent;
 
-               if (isLast) {
-                  hasFoundLastLevel = true;
+                  if (isLast) {
+                     hasFoundLastLevel = true;
+                  }
                }
             }
          }
@@ -1367,8 +1519,9 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                                        <th className="text-center text-nowrap" style={{ width: '100px' }}>Unit</th>
                                        <th className="text-center text-nowrap" style={{ width: '140px' }}>Quantity</th>
                                        <th className="text-center text-nowrap" style={{ width: '100px' }}>Rate Only</th>
-                                       <th className="text-center text-nowrap" style={{ width: '100px' }}>Provisional Sum</th>
-                                       <th className="text-center text-nowrap" style={{ width: '100px' }}>Not Quoted BOQ</th>
+                                       <th className="text-center text-nowrap" style={{ width: '100px' }}>Provisional<br />Sum</th>
+                                       <th className="text-center text-nowrap" style={{ width: '100px' }}>Amount</th>
+                                       <th className="text-center text-nowrap" style={{ width: '110px' }}>Not Quoted<br />BOQ</th>
                                     
                                     </tr>
                                  </thead>
@@ -1428,13 +1581,16 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                                              {item.quantity && item.quantity !== 0 ? item.quantity.toFixed(3) : "-"}
                                           </td>
                                           <td className="text-center text-nowrap">
-                                             {item.rateOnly == null ? '-' : item.rateOnly ? 'Yes' : 'No'}
+                                             {item.rawRateOnly ?? (item.rateOnly == null ? '-' : item.rateOnly ? 'Yes' : 'No')}
                                           </td>
                                           <td className="text-center text-nowrap">
-                                             {item.provisionalSum == null ? '-' : item.provisionalSum ? 'Yes' : 'No'}
+                                             {item.rawProvisionalSum ?? (item.provisionalSum == null ? '-' : item.provisionalSum ? 'Yes' : 'No')}
                                           </td>
                                           <td className="text-center text-nowrap">
-                                             {item.notQuotedBoq == null ? '-' : item.notQuotedBoq ? 'Yes' : 'No'}
+                                             {item.amount != null && item.amount !== 0 ? item.amount : '-'}
+                                          </td>
+                                          <td className="text-center text-nowrap">
+                                             {item.rawNotQuotedBoq ?? (item.notQuotedBoq == null ? '-' : item.notQuotedBoq ? 'Yes' : 'No')}
                                           </td>
                                        </tr>
                                     ))}
@@ -1552,7 +1708,8 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                   <div className='col-lg-6 col-md-6 col-sm-12'>
                      <InternalIcon /><span className='fw-bold fs-6 ms-2'>Internal Fields</span>
                      <div className='mt-1 rounded-3 p-2'>
-                        {internalFields.map((col, index) => (
+                        {internalFields.map((col, index) => {
+                           return (
                            <div key={index}>
                               <div className={`internal-column-container ${col.mappingFields.length > 0 ? 'mapped ' : ' '} me-2 p-3 rounded-3 mt-3 mb-3 d-flex flex-column justify-content-between text-start`}
                                  onDragOver={(e) => e.preventDefault()}
@@ -1585,6 +1742,10 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                                              <X color='#C33D1B' size={14} onClick={() => {
                                                 const updated = [...internalFields];
                                                 updated[index].mappingFields = updated[index].mappingFields.filter((_, i) => i !== chipIndex);
+                                                if (col.fields === 'provisionalSum' && updated[index].mappingFields.length === 0) {
+                                                   const amountIdx = updated.findIndex(f => f.fields === 'amount');
+                                                   if (amountIdx !== -1) updated[amountIdx].mappingFields = [];
+                                                }
                                                 setInternalFields(updated);
                                              }} />
                                           </span>
@@ -1593,7 +1754,8 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                                  }
                               </div>
                            </div>
-                        ))}
+                           );
+                        })}
                      </div>
                   </div>
                </div>
