@@ -121,7 +121,15 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
 
    const contextUoms = useUom() || [];
    const [localAddedUoms, setLocalAddedUoms] = useState([]);
-   const masterUoms = [...contextUoms, ...localAddedUoms];
+   const masterUoms = useMemo(() => {
+      const seen = new Set();
+      return [...contextUoms, ...localAddedUoms].filter(u => {
+         const code = (u?.uomCode || '').trim().toLowerCase();
+         if (!code || seen.has(code)) return false;
+         seen.add(code);
+         return true;
+      });
+   }, [contextUoms, localAddedUoms]);
 
    const [newUomForm, setNewUomForm] = useState({ show: false, code: '', name: '', forClientUom: '' });
 
@@ -402,14 +410,32 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
          fetchExcelData();
       }
    }, [debouncedSearch]);
+   const validateRequiredColumnMapping = () => {
+      const missingFields = internalFields.filter(
+         (field) => field.importance === 'Required' && (!field.mappingFields || field.mappingFields.length === 0)
+      );
+      if (missingFields.length > 0) {
+         const missingLabels = missingFields.map((field) => field.label).join(', ');
+         toast.error(`Please map all required columns: ${missingLabels}`);
+         return false;
+      }
+      return true;
+   };
+
    const fetchExcelData = async () => {
       if (!BOQfile) {
          toast.error("Please upload a BOQ file");
          return;
       }
+      if (!validateRequiredColumnMapping()) {
+         return;
+      }
       if (fileType === 'pdf'
          && (!selectedSheet || !selectedEndPage || Number(selectedEndPage) < Number(selectedSheet))) {
          toast.error("Choose a valid PDF start and end page range");
+         return;
+      }
+      if (!validateRequiredColumnMapping()) {
          return;
       }
       const columnMapping = internalFields.reduce((acc, item) => {
@@ -418,11 +444,6 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
          }
          return acc;
       }, {});
-
-      if (Object.keys(columnMapping).length === 0) {
-         toast.error("Please map at least one column");
-         return;
-      }
       try {
          setLoading(true);
          const formData = new FormData();
@@ -463,6 +484,7 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                return updated;
             });
          }
+         setSection('levelMapping');
       } catch (error) {
          console.error("Error fetching Excel data:", error);
          if (error?.response?.data?.message) {
@@ -472,7 +494,6 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
          }
       } finally {
          setLoading(false);
-         setSection('levelMapping');
       }
    };
 
@@ -540,6 +561,9 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
          toast.error("Please upload a BOQ file");
          return;
       }
+      if (!validateRequiredColumnMapping()) {
+         return;
+      }
 
       if (!selectedSheet) {
          toast.error(fileType === 'pdf' ? "Start page required" : "Sheet name required");
@@ -566,6 +590,67 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                emptySnos: emptyLastLevelItems.map(item => item.sno),
                items: emptyLastLevelItems
             });
+            return;
+         }
+      }
+
+      // Determine parent vs leaf rows.
+      // Strategy 1: Use levelMap (user-adjusted levels from the UI). A row is a parent
+      //             if any other row has parentSno === row.sno (from parentMap).
+      // Strategy 2: Fall back to boqCode dot-notation (A=L1, A.1=L2) since the backend
+      //             does NOT set level/parentSno in extractedBOQ — they default to 0.
+      const getEffectiveLevel = (item) => {
+         // User-overridden level has highest priority
+         if (levelMap[item.sno] !== undefined) return levelMap[item.sno];
+         // Backend-provided level (non-zero) next
+         if (item.level && item.level > 0) return item.level;
+         // Fall back to dot-count in boqCode (A=1, A.1=2, A.1.1=3)
+         const code = (item.boqCode || '').trim();
+         if (code) return (code.match(/\./g) || []).length + 1;
+         return 1;
+      };
+
+      // Build parentSnos: a row is a parent if the row immediately after it has a deeper effective level
+      const parentSnos = new Set();
+      for (let i = 0; i < excelData.length - 1; i++) {
+         const curr = excelData[i];
+         const next = excelData[i + 1];
+         if (getEffectiveLevel(next) > getEffectiveLevel(curr)) {
+            parentSnos.add(curr.sno);
+         }
+      }
+      // Also treat any row explicitly marked as parent via parentMap as a parent
+      Object.values(parentMap).forEach(pSno => { if (pSno) parentSnos.add(pSno); });
+
+      const isParentRow = (item) => parentSnos.has(item.sno);
+      const isLeafRow   = (item) => !parentSnos.has(item.sno);
+
+      // Validation: Parent BOQ rows must NOT have UOM or Quantity
+      const parentRowsWithUomOrQty = excelData.filter(item => {
+         if (!isParentRow(item)) return false;
+         const hasUom = item.uom && item.uom.toString().trim() !== '';
+         const hasQty = item.quantity !== null && item.quantity !== undefined &&
+                        item.quantity.toString().trim() !== '' && Number(item.quantity) !== 0;
+         return hasUom || hasQty;
+      });
+      if (parentRowsWithUomOrQty.length > 0) {
+         const names = parentRowsWithUomOrQty.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+         toast.error(`Parent BOQ items should not have UOM or Quantity: ${names}`);
+         return;
+      }
+
+      // Validation: Last-level (leaf) BOQ rows MUST have both UOM and Quantity (Excel only, not PDF)
+      if (fileType !== 'pdf') {
+         const lastLevelMissingUomOrQty = excelData.filter(item => {
+            if (!isLeafRow(item)) return false;
+            const hasUom = item.uom && item.uom.toString().trim() !== '';
+            const hasQty = item.quantity !== null && item.quantity !== undefined &&
+                           item.quantity.toString().trim() !== '' && Number(item.quantity) !== 0;
+            return !hasUom || !hasQty;
+         });
+         if (lastLevelMissingUomOrQty.length > 0) {
+            const names = lastLevelMissingUomOrQty.map(item => item.boqCode || item.boqName || `Row ${item.sno}`).join(', ');
+            toast.error(`Last-level BOQ items must have both UOM and Quantity: ${names}`);
             return;
          }
       }
@@ -705,11 +790,9 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                option => !importedValues.includes(option.value) && option.value !== '__ALL__'
             );
 
-            if (remainingOptions.length === 0 || selectedSheet === '__ALL__') {
-               setTimeout(() => {
-                  window.location.href = `/boqdefinition/${projectId}`;
-               }, 3000);
-            }
+            setTimeout(() => {
+               window.location.href = `/boqdefinition/${projectId}`;
+            }, 1500);
             setSheetOption(remainingOptions);
             setSelectedSheet('');
             setExcelData([]);
@@ -742,11 +825,11 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
             setDuplicateModal({ show: true, duplicates: error.response.data });
             return;
          }
-         if (error?.response?.data?.message) {
-            toast.error(error.response.data.message);
-         } else {
-            toast.error("Error saving BOQ mapping");
-         }
+         const errorMessage =
+            typeof error?.response?.data === 'string'
+               ? error.response.data
+               : (error?.response?.data?.message || "Error saving BOQ mapping");
+         toast.error(errorMessage);
          if (isExternalAccess) {
             window.parent.postMessage(
                {
@@ -970,8 +1053,8 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
             updatedLevelMap[sno] = level;
             updatedParentMap[sno] = findParentSno(itemIndex, level);
 
-            const nextLevel = autoIncreaseLevel ? level + 1 : level;
-            const parentSnoForSubsequent = autoIncreaseLevel ? sno : updatedParentMap[sno];
+            // Check if the row being set has UOM or Qty (is a last-level/leaf row)
+            const currentSetRowIsLast = isLastLevelRow(excelData[itemIndex]);
 
             let hasFoundLastLevel = false;
             for (let i = itemIndex + 1; i < excelData.length; i++) {
@@ -983,8 +1066,13 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                   break;
                }
 
-               updatedLevelMap[currentSno] = nextLevel;
-               updatedParentMap[currentSno] = parentSnoForSubsequent;
+               // If current set row has UOM/Qty AND next row also has UOM/Qty → siblings → DON'T increment level
+               const isSibling = currentSetRowIsLast && isLast;
+               const assignedLevel = (autoIncreaseLevel && !isSibling) ? level + 1 : level;
+               const assignedParent = isSibling ? updatedParentMap[sno] : sno;
+
+               updatedLevelMap[currentSno] = assignedLevel;
+               updatedParentMap[currentSno] = assignedParent;
 
                if (isLast) {
                   hasFoundLastLevel = true;
@@ -1554,7 +1642,10 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
             <div className='d-flex justify-content-end mt-4'>
                <button
                   className='btn action-button mt-2 fs-6'
-                  onClick={() => setPageBreakModal(true)}
+                  onClick={() => {
+                     if (!validateRequiredColumnMapping()) return;
+                     setPageBreakModal(true);
+                  }}
                   disabled={loading}
                >
                   {loading ? (
@@ -1691,7 +1782,10 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                   <FileSymlink size={20} color={`${section === 'columnMapping' ? '#FFFFFF' : '#005197'}`} />
                   <span className="ms-2 fs-6">Column Mapping</span>
                </button>
-               <button className={`btn ${section === 'levelMapping' ? 'activeView' : 'bg-white'} px-3 py-2 border border-start-0 rounded-end rounded-0`} onClick={() => { setSection('levelMapping'); }}>
+               <button className={`btn ${section === 'levelMapping' ? 'activeView' : 'bg-white'} px-3 py-2 border border-start-0 rounded-end rounded-0`} onClick={() => {
+                  if (!validateRequiredColumnMapping()) return;
+                  setSection('levelMapping');
+               }}>
                   <SlidersHorizontal size={20} color={`${section === 'levelMapping' ? '#FFFFFF' : '#005197'}`} />
                   <span className="ms-2 fs-6">Level Configuration</span>
                </button>
@@ -2073,23 +2167,31 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                            type="button"
                            className="btn action-button btn-sm px-3"
                            onClick={async () => {
-                              if (!newUomForm.code.trim() || !newUomForm.name.trim()) {
+                              const trimmedCode = newUomForm.code.trim();
+                              const trimmedName = newUomForm.name.trim();
+                              if (!trimmedCode || !trimmedName) {
                                  toast.error("Code and Name are required");
                                  return;
                               }
                               try {
                                  const res = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/addUom`, {
-                                    uomCode: newUomForm.code,
-                                    uomName: newUomForm.name,
+                                    uomCode: trimmedCode,
+                                    uomName: trimmedName,
                                     active: true
                                  }, {
                                     headers: { Authorization: `Bearer ${sessionStorage.getItem('token')}` }
                                  });
-                                 if (res.status === 200) {
+                                 if (res.status >= 200 && res.status < 300) {
                                     toast.success("UOM added successfully");
-                                    const newUomObj = { uomCode: newUomForm.code, uomName: newUomForm.name };
+                                    const newUomObj = { uomCode: trimmedCode, uomName: trimmedName };
                                     setLocalAddedUoms(prev => [...prev, newUomObj]);
-                                    setUomModal(prev => ({ ...prev, mapping: { ...prev.mapping, [newUomForm.forClientUom]: newUomForm.code } }));
+                                    if (newUomForm.forClientUom) {
+                                       setUomModal(prev => ({
+                                          ...prev,
+                                          mapping: { ...prev.mapping, [newUomForm.forClientUom]: trimmedCode }
+                                       }));
+                                    }
+                                    window.dispatchEvent(new Event('uoms-updated'));
                                     setNewUomForm({ show: false, code: '', name: '', forClientUom: '' });
                                  }
                               } catch (err) {
