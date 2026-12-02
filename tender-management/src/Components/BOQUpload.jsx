@@ -2219,7 +2219,7 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                   <div className="modal-content border-0 shadow-lg" style={{ borderRadius: '12px' }}>
                      <div className="modal-header border-0 pb-0">
                         <h5 className="modal-title fw-bold" style={{ color: '#005197' }}>UOM Mapping Required</h5>
-                        {isExternalAccess && (
+                        {/* {isExternalAccess && (
                            <button
                               className="btn btn-sm action-button position-absolute" style={{ right: '50px' }}
                               title={`Add a master UOM for ${activeClientUom || uomModal.unmatched[0] || 'the selected client UOM'}`}
@@ -2232,12 +2232,12 @@ function BOQUpload({ projectId, projectName, setUploadScreen }) {
                            >
                               + Add New
                            </button>
-                        )}
+                        )} */}
                         <button type="button" className="btn-close" onClick={() => setUomModal({ show: false, unmatched: [], mapping: {}, pendingSaveOptions: null })}></button>
                      </div>
                      <div className="modal-body py-4">
                         <p className="mb-2 text-muted" style={{ fontSize: '15px' }}>
-                           The following UOMs from the uploaded file were not found in the Master UOM list. Please map them or add them as new Master UOMs.
+                           The following UOMs from the uploaded file were not found in the Master UOM list. Please map them to a Master UOM.
                         </p>
                         <div className="table-responsive" style={{ maxHeight: '400px', overflowY: 'auto' }}>
                            <table className="table table-bordered table-sm text-center align-middle">
