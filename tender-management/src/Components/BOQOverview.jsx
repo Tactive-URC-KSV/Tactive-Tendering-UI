@@ -1099,6 +1099,15 @@ function BOQOverview({ projectId }) {
                             onClick={(e) => handleEditClick(e, boq)}
                             title="Edit BOQ"
                         />
+                        <DeleteIcon
+                            style={{ cursor: 'pointer', width: '16px', height: '16px', marginRight: '8px' }}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedNodes(new Set([boq.id]));
+                                setShowConfirmDialog(true);
+                            }}
+                            title="Delete this BOQ"
+                        />
                         {isHierarchyMode && (
                             <Move
                                 size={16}
